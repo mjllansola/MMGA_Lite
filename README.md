@@ -50,7 +50,18 @@ pipeline. There is no pre-processing, no publication layout engine.
   loaded matrix:
   - **Parallel** (sum of independent exponentials) → DAS
   - **Sequential** (A→B→C→…) → EADS
-  - **Target** (arbitrary compartmental scheme) → SAS
+  - **Target** (arbitrary compartmental scheme) → SAS. Selecting it opens a
+    **visual scheme editor**: drag compartment boxes, draw rate arrows between
+    them or down to the ground bar, mark which compartment is pumped, or start
+    from a sequential / branched / parallel template. The equivalent text form
+    (`1>2, 2>3, 3>G`) stays editable alongside it.
+- **Limit the fit region** — restrict the fit to a time and/or spectral window
+  (blank = full range). The fit, the associated spectra and every result view
+  are then defined on that window only.
+- **Force a species to zero** — per matrix, declare a component absent from
+  that measurement: its concentration profile is zeroed, so the linear solve
+  returns exactly zero for its spectrum there while the kinetics stay shared.
+  Useful when one matrix of a series genuinely lacks a component.
 - **Inspect results** in four tabs — associated spectra (DAS/SAS/EADS), fitted
   traces (data vs. fit), concentration profiles, and residuals.
 - **Export everything** — every plot exports to PNG/SVG/PDF (matplotlib

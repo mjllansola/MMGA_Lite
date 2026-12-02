@@ -23,6 +23,10 @@ from PySide6.QtWidgets import (
 from core.data import TADataset
 from core.models import ParallelModel, SequentialModel, TargetModel
 from core.fitting import GlobalFitter, FitResult, transform_spectra
+from gui.model_editor import (
+    ModelEditorDialog, connections_to_text, editor_to_model_pairs,
+    model_to_editor_pairs,
+)
 from gui.plot_widgets import (
     ExportableFigure, _write_csv, _write_matrix_csv,
     make_linlog_axes, draw_linlog, style_linlog, style_carpet_time,
@@ -96,6 +100,14 @@ class FitDialog(QDialog):
         self._thread = None
         self._worker = None
         self._fitter = None
+        # Compartments populated at t = 0 (0-based), set by the scheme
+        # editor. Default: only the first, as TargetModel always assumed.
+        self._pumped: list[int] = [0]
+        # Edge detector for "the model combo CHANGED TO Target": the editor
+        # opens on that transition only, not on every _on_model_changed
+        # call (component count, table rebuild) and never during __init__.
+        self._was_target = False
+        self._ui_ready = False
 
         root = QHBoxLayout(self)
         root.addWidget(self._build_setup_panel(), 0)
@@ -110,6 +122,7 @@ class FitDialog(QDialog):
         self.n_spin.setValue(4)
         self.n_spin.blockSignals(False)
         self._on_model_changed()
+        self._ui_ready = True
 
     # ==================================================================
     # Setup panel
@@ -143,8 +156,19 @@ class FitDialog(QDialog):
             "Target scheme, e.g. '1>2, 2>3, 3>G'. 'a>b' is transfer from "
             "compartment a to b; 'a>G' is decay of a to the ground state.")
         self.conn_edit.editingFinished.connect(self._rebuild_param_table)
+        self.edit_scheme_btn = QPushButton("Edit scheme…")
+        self.edit_scheme_btn.setToolTip(
+            "Draw the target scheme: compartments, rate arrows and which "
+            "compartments are populated at t = 0. The text on the left "
+            "stays the editable record of the result.")
+        self.edit_scheme_btn.clicked.connect(self._edit_scheme)
+        self.conn_row = QWidget()
+        row_lay = QHBoxLayout(self.conn_row)
+        row_lay.setContentsMargins(0, 0, 0, 0)
+        row_lay.addWidget(self.conn_edit, 1)
+        row_lay.addWidget(self.edit_scheme_btn)
         self.conn_row_label = QLabel("Connections")
-        form.addRow(self.conn_row_label, self.conn_edit)
+        form.addRow(self.conn_row_label, self.conn_row)
 
         lay.addWidget(mbox)
 
@@ -163,6 +187,43 @@ class FitDialog(QDialog):
             QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked)
         pl.addWidget(self.table)
         lay.addWidget(pbox, 1)
+
+        # ---- fit region -----------------------------------------------
+        rbox = QGroupBox("Fit region (blank = full range)")
+        rl = QVBoxLayout(rbox)
+        rform = QFormLayout()
+        self.t_min_edit = QLineEdit()
+        self.t_max_edit = QLineEdit()
+        self.wl_min_edit = QLineEdit()
+        self.wl_max_edit = QLineEdit()
+        for e in (self.t_min_edit, self.t_max_edit,
+                  self.wl_min_edit, self.wl_max_edit):
+            e.editingFinished.connect(self._update_region_label)
+        units = {ds.x_unit for ds in self._datasets}
+        unit = units.pop() if len(units) == 1 else None
+        suffix = f" ({unit})" if unit else ""
+        rform.addRow("Time min (ps)", self.t_min_edit)
+        rform.addRow("Time max (ps)", self.t_max_edit)
+        rform.addRow(f"Axis min{suffix}", self.wl_min_edit)
+        rform.addRow(f"Axis max{suffix}", self.wl_max_edit)
+        rl.addLayout(rform)
+        self.region_label = QLabel("")
+        self.region_label.setWordWrap(True)
+        rl.addWidget(self.region_label)
+        lay.addWidget(rbox)
+        self._update_region_label()
+
+        # ---- force species to zero ------------------------------------
+        zbox = QGroupBox("Force species to zero")
+        zl = QVBoxLayout(zbox)
+        self.zero_table = QTableWidget(0, 0)
+        self.zero_table.setToolTip(
+            "A checked species is forced to have zero spectrum in that "
+            "matrix: use it for a component absent from that measurement.")
+        self.zero_table.setMaximumHeight(130)
+        self.zero_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        zl.addWidget(self.zero_table)
+        lay.addWidget(zbox)
 
         # ---- options + run --------------------------------------------
         self.nonneg_check = QCheckBox("Non-negative spectra (NNLS)")
@@ -193,7 +254,54 @@ class FitDialog(QDialog):
     def _on_model_changed(self, *_):
         is_target = self.model_combo.currentIndex() == 2
         self.conn_edit.setVisible(is_target)
+        self.edit_scheme_btn.setVisible(is_target)
+        self.conn_row.setVisible(is_target)
         self.conn_row_label.setVisible(is_target)
+        entering = is_target and not self._was_target
+        self._was_target = is_target
+        self._rebuild_param_table()
+        if entering and self._ui_ready:
+            self._edit_scheme()
+
+    def _edit_scheme(self, *_):
+        """Open the scheme editor seeded from the connection text and, on
+        accept, write the drawn scheme back into that text.
+
+        The text line stays the canonical record; the editor only produces
+        it. The lifetime parameter keys are derived from the connections, so
+        the parameter table (and with it the zero-species grid) is rebuilt.
+        Cancel changes nothing.
+        """
+        n = int(self.n_spin.value())
+        try:
+            model_pairs = self._parse_connections(self.conn_edit.text(), n)
+        except ValueError:
+            # Empty or unparseable: seed a plain chain rather than fail.
+            model_pairs = [(i + 1, i) for i in range(n - 1)] + \
+                [(n - 1, n - 1)]
+        pumped = [p for p in self._pumped if 0 <= p < n] or [0]
+        dlg = ModelEditorDialog(
+            self, initial=(n, model_to_editor_pairs(model_pairs), pumped))
+        if dlg.exec() != QDialog.Accepted:
+            return
+        n_new, editor_pairs, pumped_new = dlg.get_model()
+        if n_new < 1 or not editor_pairs:
+            QMessageBox.warning(
+                self, "Scheme not applied",
+                "The scheme needs at least one compartment and one rate.")
+            return
+        if n_new > self.n_spin.maximum():
+            QMessageBox.warning(
+                self, "Scheme not applied",
+                f"At most {self.n_spin.maximum()} compartments are "
+                "supported.")
+            return
+        self.conn_edit.setText(
+            connections_to_text(editor_to_model_pairs(editor_pairs)))
+        self._pumped = list(pumped_new) or [0]
+        self.n_spin.blockSignals(True)
+        self.n_spin.setValue(n_new)
+        self.n_spin.blockSignals(False)
         self._rebuild_param_table()
 
     def _make_model(self):
@@ -210,8 +318,20 @@ class FitDialog(QDialog):
         # Target
         conns = self._parse_connections(self.conn_edit.text(), n)
         m = TargetModel()
-        m.setup(n, conns)
+        m.setup(n, conns, self._init_vector(n, self._pumped))
         return m, n
+
+    @staticmethod
+    def _init_vector(n: int, pumped) -> np.ndarray:
+        """Initial populations: an equal split over the pumped compartments,
+        summing to 1. A single pumped compartment 0 gives exactly
+        np.eye(n)[:, 0], the engine's default, so existing fits are
+        unchanged. With none pumped (or none in range) fall back to [0]
+        rather than an all-zero vector, which would fit nothing."""
+        ids = sorted({int(p) for p in pumped if 0 <= int(p) < n}) or [0]
+        init = np.zeros(n)
+        init[ids] = 1.0 / len(ids)
+        return init
 
     @staticmethod
     def _parse_connections(text: str, n: int) -> list:
@@ -325,9 +445,102 @@ class FitDialog(QDialog):
                                 self._fmt(par.max))
                 vary = bool(par.vary)
             self._add_param_row(key, vs, mns, mxs, vary)
+        self._rebuild_zero_table(n)
         self.status.setText(
             f"{len(self._datasets)} matrix(es) loaded. "
             "Kinetics are shared across all of them.")
+
+    def _rebuild_zero_table(self, n: int):
+        """Resize the zero-species grid to *n* species per matrix, keeping
+        the checks the user already made (keyed by matrix index and species
+        number, so they survive a change of component count or model)."""
+        t = self.zero_table
+        prior = set()
+        for r in range(t.rowCount()):
+            for c in range(t.columnCount()):
+                it = t.item(r, c)
+                if it is not None and it.checkState() == Qt.Checked:
+                    prior.add((r, c + 1))
+        t.clear()
+        t.setRowCount(len(self._datasets))
+        t.setColumnCount(n)
+        t.setHorizontalHeaderLabels([f"S{c + 1}" for c in range(n)])
+        t.setVerticalHeaderLabels([ds.name for ds in self._datasets])
+        for r in range(len(self._datasets)):
+            for c in range(n):
+                it = QTableWidgetItem()
+                it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+                it.setCheckState(Qt.Checked if (r, c + 1) in prior
+                                 else Qt.Unchecked)
+                t.setItem(r, c, it)
+        t.resizeColumnsToContents()
+
+    # ---- fit region / zero-mask parsing ----------------------------------
+
+    @staticmethod
+    def _parse_bound(edit: QLineEdit, label: str):
+        """Float from *edit*, None when blank; ValueError when not numeric."""
+        txt = edit.text().strip()
+        if not txt:
+            return None
+        try:
+            v = float(txt)
+        except ValueError:
+            raise ValueError(f"Fit region: '{txt}' is not a number "
+                             f"({label}).")
+        if not np.isfinite(v):
+            raise ValueError(f"Fit region: {label} must be finite.")
+        return v
+
+    def _parse_fit_region(self):
+        """The fit-region dict from the four fields, or None when all are
+        blank. Raises ValueError on a non-numeric entry or min > max."""
+        region = {
+            't_min': self._parse_bound(self.t_min_edit, "time min"),
+            't_max': self._parse_bound(self.t_max_edit, "time max"),
+            'wl_min': self._parse_bound(self.wl_min_edit, "axis min"),
+            'wl_max': self._parse_bound(self.wl_max_edit, "axis max"),
+        }
+        for lo, hi, what in (('t_min', 't_max', "Time"),
+                             ('wl_min', 'wl_max', "Axis")):
+            if (region[lo] is not None and region[hi] is not None
+                    and region[lo] > region[hi]):
+                raise ValueError(f"Fit region: {what} min is greater than "
+                                 f"{what.lower()} max.")
+        if all(v is None for v in region.values()):
+            return None
+        return region
+
+    def _parse_zero_mask(self) -> dict:
+        """{matrix_idx: [1-based species]} from the checked cells; matrices
+        with nothing checked are omitted ({} when nothing is checked)."""
+        out = {}
+        t = self.zero_table
+        for r in range(t.rowCount()):
+            sp = [c + 1 for c in range(t.columnCount())
+                  if t.item(r, c) is not None
+                  and t.item(r, c).checkState() == Qt.Checked]
+            if sp:
+                out[r] = sp
+        return out
+
+    def _update_region_label(self):
+        """Report the grid the current region leaves, per matrix, e.g.
+        'fitting 180 x 42 of 245 x 60 points'. Quiet on a bad entry: the
+        error is raised when the fit is started."""
+        try:
+            region = self._parse_fit_region()
+        except ValueError as exc:
+            self.region_label.setText(str(exc))
+            return
+        parts = []
+        for ds in self._datasets:
+            d = ds
+            if region:
+                d = ds.crop_time(region['t_min'], region['t_max'])
+                d = d.crop_wavelength(region['wl_min'], region['wl_max'])
+            parts.append(f"{d.nt} x {d.nw} of {ds.nt} x {ds.nw}")
+        self.region_label.setText("fitting " + "; ".join(parts) + " points")
 
     def _add_param_row(self, key, value_str, min_str, max_str, vary):
         r = self.table.rowCount()
@@ -477,11 +690,19 @@ class FitDialog(QDialog):
             return f"Axis ({ds.x_unit})"
         return "Wavelength (nm)"
 
+    def _ds(self, idx: int):
+        """The dataset the current result is defined on: the fitted
+        (possibly cropped) copy when a result exists, else the full one."""
+        r = self._result
+        if r is not None and r.datasets and idx < len(r.datasets):
+            return r.datasets[idx]
+        return self._datasets[idx]
+
     def _refresh_results(self):
         if self._result is None:
             return
         idx = self._current_idx()
-        ds = self._datasets[idx]
+        ds = self._ds(idx)
         # Reconfigure the trace-tab wavelength slider for this matrix.
         self.trace_slider.blockSignals(True)
         self.trace_slider.setRange(0, max(ds.nw - 1, 0))
@@ -514,14 +735,17 @@ class FitDialog(QDialog):
         if self._result is None:
             return
         idx = self._current_idx()
-        ds = self._datasets[idx]
+        ds = self._ds(idx)
         kind, S = self._spectra_for_view(idx)
         ax = self.ax_spec
         ax.clear()
         if S is not None:
             r = self._result
+            forced = set((r.species_zero_mask or {}).get(idx, []))
             for c in range(S.shape[0]):
                 label = r.labels[c] if c < len(r.labels) else f"C{c+1}"
+                if (c + 1) in forced:
+                    label += " (forced 0)"
                 ax.plot(ds.wavelength, S[c, :], label=label)
             ax.legend(fontsize=8, ncol=2)
         ax.axhline(0, color="gray", lw=0.6)
@@ -536,7 +760,7 @@ class FitDialog(QDialog):
         if self._result is None:
             return
         idx = self._current_idx()
-        ds = self._datasets[idx]
+        ds = self._ds(idx)
         wi = int(self.trace_slider.value())
         wi = min(wi, ds.nw - 1)
         fit = self._result.fitted_data(idx)
@@ -561,7 +785,7 @@ class FitDialog(QDialog):
         if self._result is None:
             return
         idx = self._current_idx()
-        ds = self._datasets[idx]
+        ds = self._ds(idx)
         C = self._result.profiles[idx]
         r = self._result
         self.ax_conc_lin.clear()
@@ -581,7 +805,7 @@ class FitDialog(QDialog):
         if self._result is None:
             return
         idx = self._current_idx()
-        ds = self._datasets[idx]
+        ds = self._ds(idx)
         R = self._result.residuals[idx]
         ax = self.ax_res
         ax.clear()
@@ -608,7 +832,7 @@ class FitDialog(QDialog):
         if self._result is None:
             return
         idx = self._current_idx()
-        ds = self._datasets[idx]
+        ds = self._ds(idx)
         kind, S = self._spectra_for_view(idx)
         if S is None:
             return
@@ -623,7 +847,7 @@ class FitDialog(QDialog):
         if self._result is None:
             return
         idx = self._current_idx()
-        ds = self._datasets[idx]
+        ds = self._ds(idx)
         wi = min(int(self.trace_slider.value()), ds.nw - 1)
         fit = self._result.fitted_data(idx)
         header = ["time_ps", "data", "fit"]
@@ -635,7 +859,7 @@ class FitDialog(QDialog):
         if self._result is None:
             return
         idx = self._current_idx()
-        ds = self._datasets[idx]
+        ds = self._ds(idx)
         C = self._result.profiles[idx]
         labels = self._result.labels
         header = ["time_ps"] + [
@@ -648,7 +872,7 @@ class FitDialog(QDialog):
         if self._result is None:
             return
         idx = self._current_idx()
-        ds = self._datasets[idx]
+        ds = self._ds(idx)
         _write_matrix_csv(path, ds.time, ds.wavelength,
                           self._result.residuals[idx])
 
@@ -659,11 +883,16 @@ class FitDialog(QDialog):
     def _run(self):
         try:
             model, params = self._build_params()
+            region = self._parse_fit_region()
+            zero_mask = self._parse_zero_mask()
+            nonneg = self.nonneg_check.isChecked()
+            self._fitter = GlobalFitter(
+                self._datasets, model, nonneg=nonneg,
+                species_zero_mask=zero_mask, fit_region=region,
+                n_species=self.zero_table.columnCount())
         except ValueError as exc:
             QMessageBox.warning(self, "Fit setup error", str(exc))
             return
-        nonneg = self.nonneg_check.isChecked()
-        self._fitter = GlobalFitter(self._datasets, model, nonneg=nonneg)
 
         self.run_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
@@ -714,8 +943,30 @@ class FitDialog(QDialog):
 
         taus = self._format_lifetimes(result)
         self.status.setText(
-            f"Done. redχ²={result.redchi:.3e}, nfev={result.nfev}. {taus}")
+            f"Done. redχ²={result.redchi:.3e}, nfev={result.nfev}. {taus}"
+            + self._format_restriction(result))
         self._refresh_results()
+
+    @staticmethod
+    def _format_restriction(result: FitResult) -> str:
+        """Status-line suffix naming the fit region and the zeroed species
+        when the fit was restricted; empty otherwise."""
+        parts = []
+        reg = result.fit_region
+        if reg:
+            def span(lo, hi, unit):
+                a = "-inf" if lo is None else f"{lo:.6g}"
+                b = "+inf" if hi is None else f"{hi:.6g}"
+                return f"{a}..{b}{unit}"
+            parts.append(
+                "Region: t " + span(reg['t_min'], reg['t_max'], " ps")
+                + ", axis " + span(reg['wl_min'], reg['wl_max'], ""))
+        zm = result.species_zero_mask
+        if zm:
+            parts.append("Forced to zero: " + "; ".join(
+                f"matrix {i + 1}: " + ",".join(f"S{k}" for k in sp)
+                for i, sp in sorted(zm.items())))
+        return (" " + ". ".join(parts) + ".") if parts else ""
 
     @staticmethod
     def _format_lifetimes(result: FitResult) -> str:

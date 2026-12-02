@@ -31,8 +31,8 @@ authors:
     # orcid: "https://orcid.org/0000-0000-0000-0000"
 repository-code: "https://github.com/mjllansola/MMGA_Lite"
 license: MIT
-version: "v1.1"
-date-released: "2026-09-27"
+version: "v1.2"
+date-released: "2026-12-02"
 doi: "10.5281/zenodo.22991534"
 identifiers:
   - type: doi

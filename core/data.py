@@ -220,6 +220,36 @@ class TADataset:
         return self.data[idx, :]
 
     # ------------------------------------------------------------------
+    # Cropping
+    # ------------------------------------------------------------------
+    # Each crop returns a NEW dataset, so the descriptive metadata (name and
+    # axis unit) has to be carried across by hand: it describes the sample,
+    # not the slice of it that survived the crop.
+
+    def crop_time(self, t_min: float | None,
+                  t_max: float | None) -> "TADataset":
+        """Copy keeping the time points in [t_min, t_max]; None = open end."""
+        lo = -np.inf if t_min is None else t_min
+        hi = np.inf if t_max is None else t_max
+        mask = (self.time >= lo) & (self.time <= hi)
+        out = TADataset.from_numpy(self.time[mask], self.wavelength,
+                                   self.data[mask, :], self.name)
+        out.x_unit = self.x_unit
+        return out
+
+    def crop_wavelength(self, w_min: float | None,
+                        w_max: float | None) -> "TADataset":
+        """Copy keeping the spectral points in [w_min, w_max]; None = open
+        end. The axis may be wavelength or wavenumber (see ``x_unit``)."""
+        lo = -np.inf if w_min is None else w_min
+        hi = np.inf if w_max is None else w_max
+        mask = (self.wavelength >= lo) & (self.wavelength <= hi)
+        out = TADataset.from_numpy(self.time, self.wavelength[mask],
+                                   self.data[:, mask], self.name)
+        out.x_unit = self.x_unit
+        return out
+
+    # ------------------------------------------------------------------
     # Demo data generator (for quick testing without a data file)
     # ------------------------------------------------------------------
 
