@@ -39,6 +39,9 @@ identifiers:
     value: "10.5281/zenodo.22991534"
     description: "Concept DOI - resolves to the latest version"
   - type: doi
+    value: "10.5281/zenodo.24743818"
+    description: "Version DOI for v1.2"
+  - type: doi
     value: "10.5281/zenodo.22991535"
     description: "Version DOI for v1.1"
 keywords:
